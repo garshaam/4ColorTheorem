@@ -1,4 +1,5 @@
 import { TEAM_FAMILIES, shadesForTeam } from '../shared/palettes.js';
+import { canPlace, scoreTerritories } from '../shared/rules.js';
 import { createMapView } from './mapView.js';
 
 const app = document.getElementById('app');
@@ -7,6 +8,8 @@ const state = {
   name: localStorage.getItem('fourcolor-name') || 'Player',
   lobby: null,
   game: null,
+  confirmedGame: null,
+  pendingMoves: [],
   shade: 0,
   error: '',
   mapView: null,
@@ -25,19 +28,28 @@ function connect() {
     const message = JSON.parse(event.data);
     if (message.type === 'error') {
       state.error = message.error;
-      render();
+      if (state.game && state.confirmedGame) {
+        state.pendingMoves = [];
+        state.game = cloneGame(state.confirmedGame);
+        updateGame();
+      } else {
+        render();
+      }
       return;
     }
     if (message.type === 'lobby') {
       state.lobby = message;
       state.game = null;
+      state.confirmedGame = null;
+      state.pendingMoves = [];
       state.error = '';
       render();
       return;
     }
     if (message.type === 'game') {
       const first = !state.game;
-      state.game = message;
+      state.confirmedGame = cloneGame(message);
+      state.game = reconcileGame(message);
       state.lobby = null;
       state.error = '';
       if (state.shade >= message.colorCount) state.shade = 0;
@@ -48,6 +60,8 @@ function connect() {
     if (message.type === 'left') {
       state.lobby = null;
       state.game = null;
+      state.confirmedGame = null;
+      state.pendingMoves = [];
       render();
     }
   });
@@ -67,6 +81,39 @@ function send(payload) {
 
 function saveName() {
   localStorage.setItem('fourcolor-name', state.name);
+}
+
+function cloneGame(game) {
+  return {
+    ...game,
+    owners: game.owners.map((owner) => (owner ? { ...owner } : null)),
+    scores: [...game.scores],
+  };
+}
+
+function reconcileGame(serverGame) {
+  const game = cloneGame(serverGame);
+  const stillPending = [];
+  for (const move of state.pendingMoves) {
+    const owner = game.owners[move.territoryId];
+    if (owner && owner.teamId === move.teamId && owner.shade === move.shade) continue;
+    if (
+      canPlace({
+        territoryId: move.territoryId,
+        teamId: move.teamId,
+        shade: move.shade,
+        owners: game.owners,
+        neighbors: game.map.neighbors,
+        colorCount: game.colorCount,
+      })
+    ) {
+      game.owners[move.territoryId] = { teamId: move.teamId, shade: move.shade };
+      stillPending.push(move);
+    }
+  }
+  state.pendingMoves = stillPending;
+  game.scores = scoreTerritories(game.owners, game.teamCount);
+  return game;
 }
 
 function render() {
@@ -118,7 +165,7 @@ function renderLobby() {
   app.innerHTML = `
     <div class="page">
       <h1>Lobby ${escapeHtml(lobby.roomCode)}</h1>
-      <p class="subtitle">Share the room code. Pick a team, then start.</p>
+      <p class="subtitle">Share the room code. Click a team to join it, then start.</p>
       <div class="panel">
         <div class="row">
           <label>Name <input id="name" maxlength="18" value="${escapeHtml(state.name)}" /></label>
@@ -158,18 +205,26 @@ function renderLobby() {
     document.getElementById('map-type').onchange = (event) => send({ type: 'setMap', mapType: event.target.value });
     document.getElementById('start').onclick = () => send({ type: 'start' });
     document.querySelectorAll('[data-add-bot]').forEach((button) => {
-      button.onclick = () => {
+      button.onclick = (event) => {
+        event.stopPropagation();
         const teamId = Number(button.dataset.addBot);
         const difficulty = document.querySelector(`[data-diff="${teamId}"]`).value;
         send({ type: 'addBot', teamId, difficulty });
       };
     });
     document.querySelectorAll('[data-remove-bot]').forEach((button) => {
-      button.onclick = () => send({ type: 'removeBot', playerId: button.dataset.removeBot });
+      button.onclick = (event) => {
+        event.stopPropagation();
+        send({ type: 'removeBot', playerId: button.dataset.removeBot });
+      };
+    });
+    document.querySelectorAll('[data-diff]').forEach((select) => {
+      select.onclick = (event) => event.stopPropagation();
+      select.onmousedown = (event) => event.stopPropagation();
     });
   }
-  document.querySelectorAll('[data-pick-team]').forEach((button) => {
-    button.onclick = () => send({ type: 'pickTeam', teamId: Number(button.dataset.pickTeam) });
+  document.querySelectorAll('[data-pick-team]').forEach((card) => {
+    card.onclick = () => send({ type: 'pickTeam', teamId: Number(card.dataset.pickTeam) });
   });
   document.getElementById('leave').onclick = () => send({ type: 'leave' });
 }
@@ -177,26 +232,28 @@ function renderLobby() {
 function teamCard(lobby, teamId) {
   const family = TEAM_FAMILIES[teamId];
   const members = lobby.players.filter((player) => player.teamId === teamId);
+  const mine = lobby.you.teamId === teamId;
   return `
-    <div class="team-card" style="border-color:${family.ink}">
-      <h3>${family.name}</h3>
-      ${members.map((player) => `
-        <div class="player-line">
-          <span>${escapeHtml(player.name)}${player.host ? ' (host)' : ''}</span>
-          ${lobby.you.host && player.bot ? `<button data-remove-bot="${player.id}">Remove</button>` : ''}
-        </div>
-      `).join('') || '<div class="player-line"><span>Empty</span></div>'}
-      <div class="row">
-        <button data-pick-team="${teamId}">Join ${family.name}</button>
-        ${lobby.you.host ? `
+    <div class="team-card ${mine ? 'mine' : ''}" data-pick-team="${teamId}" style="border-color:${family.ink}">
+      <h3>${family.name}${mine ? ' · you' : ''}</h3>
+      <div class="team-members">
+        ${members.map((player) => `
+          <div class="player-line">
+            <span>${escapeHtml(player.name)}${player.host ? ' (host)' : ''}</span>
+            ${lobby.you.host && player.bot ? `<button class="remove-bot" data-remove-bot="${player.id}" title="Remove bot">×</button>` : ''}
+          </div>
+        `).join('') || '<div class="player-line"><span>Empty</span></div>'}
+      </div>
+      ${lobby.you.host ? `
+        <div class="team-bot-controls">
           <select data-diff="${teamId}">
             <option value="slow">Slow</option>
             <option value="medium" selected>Medium</option>
             <option value="fast">Fast</option>
           </select>
           <button data-add-bot="${teamId}">Add bot</button>
-        ` : ''}
-      </div>
+        </div>
+      ` : '<div class="team-bot-controls"></div>'}
     </div>
   `;
 }
@@ -207,7 +264,7 @@ function updateGame() {
     renderGame();
     return;
   }
-  state.mapView.setGame(game.map, game.owners, game.colorCount);
+  state.mapView.setOwners(game.owners);
   const scores = document.querySelector('.scores');
   if (scores) {
     scores.innerHTML = game.scores
@@ -219,6 +276,38 @@ function updateGame() {
   const existing = document.querySelector('.overlay');
   if (game.over && !existing) renderGame();
   if (!game.over && existing) renderGame();
+}
+
+function selectShade(shade) {
+  if (!state.game || shade < 0 || shade >= state.game.colorCount) return;
+  state.shade = shade;
+  document.querySelectorAll('[data-shade]').forEach((button) => {
+    button.classList.toggle('selected', Number(button.dataset.shade) === shade);
+  });
+}
+
+function tryColor(territoryId) {
+  const game = state.game;
+  if (!game || game.over) return;
+  const teamId = game.you?.teamId ?? 0;
+  const shade = state.shade;
+  if (
+    !canPlace({
+      territoryId,
+      teamId,
+      shade,
+      owners: game.owners,
+      neighbors: game.map.neighbors,
+      colorCount: game.colorCount,
+    })
+  ) {
+    return;
+  }
+  game.owners[territoryId] = { teamId, shade };
+  game.scores = scoreTerritories(game.owners, game.teamCount);
+  state.pendingMoves.push({ territoryId, teamId, shade });
+  updateGame();
+  send({ type: 'color', territoryId, shade });
 }
 
 function renderGame() {
@@ -252,7 +341,7 @@ function renderGame() {
             </button>
           `).join('')}
         </div>
-        <div class="hint">Keys 1-${game.colorCount} pick a shade. Drag to pan. Wheel to zoom.</div>
+        <div class="hint">Keys 1-${game.colorCount} pick a shade. Wheel or buttons to zoom.</div>
         <button id="leave-game">Leave</button>
         <p class="error">${escapeHtml(state.error)}</p>
       </div>
@@ -260,21 +349,17 @@ function renderGame() {
     </div>
   `;
   const canvas = document.getElementById('map');
-  state.mapView = createMapView(canvas, {
-    onPick(territoryId) {
-      send({ type: 'color', territoryId, shade: state.shade });
-    },
-  });
+  state.mapView = createMapView(canvas, { onPick: tryColor });
   state.mapView.setGame(game.map, game.owners, game.colorCount);
   document.getElementById('zoom-in').onclick = () => state.mapView.zoomIn();
   document.getElementById('zoom-out').onclick = () => state.mapView.zoomOut();
   document.getElementById('zoom-reset').onclick = () => state.mapView.reset();
   document.getElementById('leave-game').onclick = () => send({ type: 'leave' });
   document.querySelectorAll('[data-shade]').forEach((button) => {
-    button.onclick = () => {
-      state.shade = Number(button.dataset.shade);
-      renderGame();
-    };
+    button.addEventListener('pointerdown', (event) => {
+      event.preventDefault();
+      selectShade(Number(button.dataset.shade));
+    });
   });
   if (game.over) {
     const again = document.getElementById('play-again');
@@ -330,8 +415,8 @@ window.addEventListener('keydown', (event) => {
   if (!state.game) return;
   const n = Number(event.key);
   if (n >= 1 && n <= state.game.colorCount) {
-    state.shade = n - 1;
-    renderGame();
+    event.preventDefault();
+    selectShade(n - 1);
   }
 });
 

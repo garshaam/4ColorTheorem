@@ -1,7 +1,9 @@
 import { shadeStyle } from '../shared/palettes.js';
 
 export function createMapView(canvas, { onPick }) {
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const cache = document.createElement('canvas');
+  const cacheCtx = cache.getContext('2d', { alpha: false });
   const state = {
     map: null,
     owners: [],
@@ -9,20 +11,23 @@ export function createMapView(canvas, { onPick }) {
     scale: 1,
     offsetX: 0,
     offsetY: 0,
-    dragging: false,
-    moved: false,
-    lastX: 0,
-    lastY: 0,
     hoverId: -1,
   };
 
   function resize() {
     const rect = canvas.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-    canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    const width = Math.max(1, Math.floor(rect.width * dpr));
+    const height = Math.max(1, Math.floor(rect.height * dpr));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      cache.width = width;
+      cache.height = height;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    draw();
+    cacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    rebuildCache();
   }
 
   function fit() {
@@ -34,7 +39,7 @@ export function createMapView(canvas, { onPick }) {
     state.scale = Math.max(0.2, Math.min(sx, sy));
     state.offsetX = (rect.width - state.map.width * state.scale) / 2;
     state.offsetY = (rect.height - state.map.height * state.scale) / 2;
-    draw();
+    rebuildCache();
   }
 
   function screenToWorld(x, y) {
@@ -54,113 +59,141 @@ export function createMapView(canvas, { onPick }) {
     return -1;
   }
 
-  function draw() {
+  function rebuildCache() {
     const rect = canvas.getBoundingClientRect();
-    ctx.clearRect(0, 0, rect.width, rect.height);
-    ctx.fillStyle = '#c5d7e0';
-    ctx.fillRect(0, 0, rect.width, rect.height);
-    drawPaperNoise(rect.width, rect.height);
-    if (!state.map) return;
+    cacheCtx.setTransform(window.devicePixelRatio || 1, 0, 0, window.devicePixelRatio || 1, 0, 0);
+    cacheCtx.fillStyle = '#c5d7e0';
+    cacheCtx.fillRect(0, 0, rect.width, rect.height);
+    drawPaperNoise(cacheCtx, rect.width, rect.height);
+    if (!state.map) {
+      blit();
+      return;
+    }
 
-    ctx.save();
-    ctx.translate(state.offsetX, state.offsetY);
-    ctx.scale(state.scale, state.scale);
-
+    cacheCtx.save();
+    cacheCtx.translate(state.offsetX, state.offsetY);
+    cacheCtx.scale(state.scale, state.scale);
     for (const territory of state.map.territories) {
-      const owner = state.owners[territory.id];
-      fillTerritory(territory, owner);
+      fillTerritory(cacheCtx, territory, state.owners[territory.id]);
     }
+    strokeBorders(cacheCtx);
+    cacheCtx.restore();
+    blit();
+  }
 
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    for (const border of state.map.borders) {
-      ctx.beginPath();
-      border.points.forEach((point, index) => {
-        if (index === 0) ctx.moveTo(point.x, point.y);
-        else ctx.lineTo(point.x, point.y);
-      });
-      const coast = border.a < 0 || border.b < 0;
-      ctx.strokeStyle = coast ? '#1b140e' : '#24180f';
-      ctx.lineWidth = (coast ? 3.4 : 2.7) / Math.sqrt(state.scale);
-      ctx.stroke();
-    }
+  function paintTerritory(territoryId) {
+    if (!state.map) return;
+    const territory = state.map.territories[territoryId];
+    if (!territory) return;
+    cacheCtx.save();
+    cacheCtx.translate(state.offsetX, state.offsetY);
+    cacheCtx.scale(state.scale, state.scale);
+    fillTerritory(cacheCtx, territory, state.owners[territoryId]);
+    strokeBorders(cacheCtx, territoryId);
+    cacheCtx.restore();
+    blit();
+  }
 
-    if (state.hoverId >= 0) {
+  function blit() {
+    const dpr = window.devicePixelRatio || 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(cache, 0, 0);
+    if (state.hoverId >= 0 && state.map) {
       const territory = state.map.territories[state.hoverId];
-      trace(territory);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.save();
+      ctx.translate(state.offsetX, state.offsetY);
+      ctx.scale(state.scale, state.scale);
+      trace(ctx, territory);
       ctx.strokeStyle = 'rgba(43,33,24,0.55)';
       ctx.lineWidth = 1.4 / state.scale;
       ctx.stroke();
-    }
-
-    ctx.restore();
-  }
-
-  function fillTerritory(territory, owner) {
-    trace(territory);
-    if (!owner) {
-      ctx.fillStyle = '#f7edd4';
-      ctx.fill();
-      hatch(territory, '#cbb892', 28, 0.55);
-      return;
-    }
-    const shade = shadeStyle(owner.teamId, owner.shade, state.colorCount);
-    ctx.fillStyle = shade.fill;
-    ctx.fill();
-    hatch(territory, 'rgba(40,24,12,0.55)', shade.hatchAngle, 1);
-    if (territory.area >= 70) {
-      ctx.save();
-      trace(territory);
-      ctx.clip();
-      ctx.fillStyle = isDark(shade.fill) ? '#fff6df' : '#2b2118';
-      ctx.font = `${Math.max(10, 12 / Math.sqrt(state.scale))}px "Comic Sans MS", "Comic Neue", cursive`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(shade.label, territory.centroid.x, territory.centroid.y);
       ctx.restore();
     }
   }
 
-  function hatch(territory, color, angle, alpha) {
-    ctx.save();
-    trace(territory);
-    ctx.clip();
-    ctx.globalAlpha = alpha;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.35 / Math.sqrt(state.scale);
+  function fillTerritory(target, territory, owner) {
+    trace(target, territory);
+    if (!owner) {
+      target.fillStyle = '#f7edd4';
+      target.fill();
+      hatch(target, territory, '#cbb892', 28, 0.55);
+      return;
+    }
+    const shade = shadeStyle(owner.teamId, owner.shade, state.colorCount);
+    target.fillStyle = shade.fill;
+    target.fill();
+    hatch(target, territory, 'rgba(40,24,12,0.55)', shade.hatchAngle, 1);
+    if (territory.area >= 70) {
+      target.save();
+      trace(target, territory);
+      target.clip();
+      target.fillStyle = isDark(shade.fill) ? '#fff6df' : '#2b2118';
+      target.font = `${Math.max(10, 12 / Math.sqrt(state.scale))}px "Comic Sans MS", "Comic Neue", cursive`;
+      target.textAlign = 'center';
+      target.textBaseline = 'middle';
+      target.fillText(shade.label, territory.centroid.x, territory.centroid.y);
+      target.restore();
+    }
+  }
+
+  function hatch(target, territory, color, angle, alpha) {
+    target.save();
+    trace(target, territory);
+    target.clip();
+    target.globalAlpha = alpha;
+    target.strokeStyle = color;
+    target.lineWidth = 1.35 / Math.sqrt(state.scale);
     const rad = (angle * Math.PI) / 180;
     const dx = Math.cos(rad);
     const dy = Math.sin(rad);
     const span = 900;
     for (let i = -span; i < span; i += 5.5) {
-      ctx.beginPath();
-      ctx.moveTo(territory.centroid.x + -dy * i - dx * span, territory.centroid.y + dx * i - dy * span);
-      ctx.lineTo(territory.centroid.x + -dy * i + dx * span, territory.centroid.y + dx * i + dy * span);
-      ctx.stroke();
+      target.beginPath();
+      target.moveTo(territory.centroid.x + -dy * i - dx * span, territory.centroid.y + dx * i - dy * span);
+      target.lineTo(territory.centroid.x + -dy * i + dx * span, territory.centroid.y + dx * i + dy * span);
+      target.stroke();
     }
-    ctx.restore();
+    target.restore();
   }
 
-  function trace(territory) {
+  function strokeBorders(target, onlyTerritoryId = null) {
+    target.lineJoin = 'round';
+    target.lineCap = 'round';
+    for (const border of state.map.borders) {
+      if (onlyTerritoryId != null && border.a !== onlyTerritoryId && border.b !== onlyTerritoryId) continue;
+      target.beginPath();
+      border.points.forEach((point, index) => {
+        if (index === 0) target.moveTo(point.x, point.y);
+        else target.lineTo(point.x, point.y);
+      });
+      const coast = border.a < 0 || border.b < 0;
+      target.strokeStyle = coast ? '#1b140e' : '#24180f';
+      target.lineWidth = (coast ? 3.4 : 2.7) / Math.sqrt(state.scale);
+      target.stroke();
+    }
+  }
+
+  function trace(target, territory) {
     const rings = territory.rings?.length ? territory.rings : [territory.polygon];
-    ctx.beginPath();
+    target.beginPath();
     for (const ring of rings) {
       ring.forEach((point, index) => {
-        if (index === 0) ctx.moveTo(point.x, point.y);
-        else ctx.lineTo(point.x, point.y);
+        if (index === 0) target.moveTo(point.x, point.y);
+        else target.lineTo(point.x, point.y);
       });
-      ctx.closePath();
+      target.closePath();
     }
   }
 
-  function drawPaperNoise(width, height) {
-    ctx.save();
-    ctx.globalAlpha = 0.08;
+  function drawPaperNoise(target, width, height) {
+    target.save();
+    target.globalAlpha = 0.08;
     for (let i = 0; i < 80; i++) {
-      ctx.fillStyle = i % 2 ? '#8aa0aa' : '#efe2c0';
-      ctx.fillRect((i * 97) % width, (i * 53) % height, 18, 10);
+      target.fillStyle = i % 2 ? '#8aa0aa' : '#efe2c0';
+      target.fillRect((i * 97) % width, (i * 53) % height, 18, 10);
     }
-    ctx.restore();
+    target.restore();
   }
 
   function zoomAt(clientX, clientY, factor) {
@@ -171,7 +204,14 @@ export function createMapView(canvas, { onPick }) {
     state.scale = Math.min(8, Math.max(0.25, state.scale * factor));
     state.offsetX = x - world.x * state.scale;
     state.offsetY = y - world.y * state.scale;
-    draw();
+    rebuildCache();
+  }
+
+  function pickAt(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const world = screenToWorld(clientX - rect.left, clientY - rect.top);
+    const id = hitTest(world.x, world.y);
+    if (id >= 0) onPick(id);
   }
 
   canvas.addEventListener('wheel', (event) => {
@@ -180,65 +220,65 @@ export function createMapView(canvas, { onPick }) {
   }, { passive: false });
 
   canvas.addEventListener('pointerdown', (event) => {
-    canvas.setPointerCapture(event.pointerId);
-    state.dragging = true;
-    state.moved = false;
-    state.lastX = event.clientX;
-    state.lastY = event.clientY;
-    canvas.classList.add('dragging');
+    if (event.button !== 0) return;
+    pickAt(event.clientX, event.clientY);
   });
 
   canvas.addEventListener('pointermove', (event) => {
     const rect = canvas.getBoundingClientRect();
     const world = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
-    state.hoverId = hitTest(world.x, world.y);
-    if (state.dragging) {
-      const dx = event.clientX - state.lastX;
-      const dy = event.clientY - state.lastY;
-      if (Math.hypot(dx, dy) > 3) state.moved = true;
-      if (state.moved) {
-        state.offsetX += dx;
-        state.offsetY += dy;
-        state.lastX = event.clientX;
-        state.lastY = event.clientY;
-      }
-    }
-    draw();
+    const hoverId = hitTest(world.x, world.y);
+    if (hoverId === state.hoverId) return;
+    state.hoverId = hoverId;
+    blit();
   });
 
-  function endPointer(event) {
-    if (!state.dragging) return;
-    state.dragging = false;
-    canvas.classList.remove('dragging');
-    if (!state.moved) {
-      const rect = canvas.getBoundingClientRect();
-      const world = screenToWorld(event.clientX - rect.left, event.clientY - rect.top);
-      const id = hitTest(world.x, world.y);
-      if (id >= 0) onPick(id);
-    }
-  }
-
-  canvas.addEventListener('pointerup', endPointer);
-  canvas.addEventListener('pointercancel', () => {
-    state.dragging = false;
-    canvas.classList.remove('dragging');
+  window.addEventListener('resize', () => {
+    resize();
+    fit();
   });
-
-  window.addEventListener('resize', resize);
 
   return {
     setGame(map, owners, colorCount) {
-      const first = !state.map;
+      const first = !state.map || state.map !== map;
       state.map = map;
-      state.owners = owners;
       state.colorCount = colorCount;
-      resize();
-      if (first) fit();
-      else draw();
-      requestAnimationFrame(() => {
+      if (first) {
+        state.owners = owners.map((owner) => (owner ? { ...owner } : null));
         resize();
-        if (first) fit();
-      });
+        fit();
+        requestAnimationFrame(() => {
+          resize();
+          fit();
+        });
+        return;
+      }
+      this.setOwners(owners);
+    },
+    setOwners(owners) {
+      const previous = state.owners;
+      state.owners = owners.map((owner) => (owner ? { ...owner } : null));
+      if (!previous.length) {
+        rebuildCache();
+        return;
+      }
+      let changed = 0;
+      let lastChanged = -1;
+      for (let i = 0; i < state.owners.length; i++) {
+        const before = previous[i];
+        const after = state.owners[i];
+        const same = (!before && !after) || (before && after && before.teamId === after.teamId && before.shade === after.shade);
+        if (!same) {
+          changed += 1;
+          lastChanged = i;
+        }
+      }
+      if (changed === 0) {
+        blit();
+        return;
+      }
+      if (changed === 1) paintTerritory(lastChanged);
+      else rebuildCache();
     },
     zoomIn() {
       const rect = canvas.getBoundingClientRect();
