@@ -1,6 +1,13 @@
 import { TEAM_FAMILIES, shadesForTeam } from '../shared/palettes.js';
 import { canPlace, scoreTerritories } from '../shared/rules.js';
+import {
+  CHARGE_TIMEOUT_MS,
+  applyChargeClick,
+  clearCharge,
+  createCharge,
+} from '../shared/charge.js';
 import { createMapView } from './mapView.js';
+import { isMuted, playCrack, playReject, playTick, playUnlock, setMuted } from './audio.js';
 
 const app = document.getElementById('app');
 const state = {
@@ -13,6 +20,9 @@ const state = {
   shade: 0,
   error: '',
   mapView: null,
+  charge: createCharge(),
+  chargeTimer: null,
+  notice: '',
 };
 
 function wsUrl() {
@@ -46,6 +56,10 @@ function connect() {
       render();
       return;
     }
+    if (message.type === 'team_shatter') {
+      handleShatter(message);
+      return;
+    }
     if (message.type === 'game') {
       const first = !state.game;
       state.confirmedGame = cloneGame(message);
@@ -53,6 +67,9 @@ function connect() {
       state.lobby = null;
       state.error = '';
       if (state.shade >= message.colorCount) state.shade = 0;
+      if (state.charge.territoryId != null && state.game.owners[state.charge.territoryId]) {
+        resetCharge();
+      }
       if (first || !document.getElementById('map')) render();
       else updateGame();
       return;
@@ -140,7 +157,7 @@ function renderHome() {
           <button id="join">Join room</button>
         </div>
         <p class="error">${escapeHtml(state.error)}</p>
-        <p class="hint">Each team has its own crayons. You can always color next to another team.</p>
+        <p class="hint">Each team has its own crayons. Shade N needs N clicks. If you trap a tile, your team cracks.</p>
       </div>
     </div>
   `;
@@ -280,10 +297,66 @@ function updateGame() {
 
 function selectShade(shade) {
   if (!state.game || shade < 0 || shade >= state.game.colorCount) return;
+  if (state.shade !== shade) resetCharge();
   state.shade = shade;
   document.querySelectorAll('[data-shade]').forEach((button) => {
     button.classList.toggle('selected', Number(button.dataset.shade) === shade);
   });
+}
+
+function resetCharge() {
+  clearCharge(state.charge);
+  if (state.chargeTimer) {
+    clearTimeout(state.chargeTimer);
+    state.chargeTimer = null;
+  }
+  state.mapView?.setCharge(null);
+}
+
+function armChargeTimer() {
+  if (state.chargeTimer) clearTimeout(state.chargeTimer);
+  state.chargeTimer = setTimeout(() => {
+    resetCharge();
+  }, CHARGE_TIMEOUT_MS);
+}
+
+function showCharge() {
+  const game = state.game;
+  if (!game || state.charge.territoryId == null) {
+    state.mapView?.setCharge(null);
+    return;
+  }
+  const shade = shadesForTeam(game.you?.teamId ?? 0, game.colorCount)[state.charge.shade];
+  state.mapView?.setCharge({
+    territoryId: state.charge.territoryId,
+    shade: state.charge.shade,
+    clicks: state.charge.clicks,
+    needed: state.charge.shade + 1,
+    color: shade.fill,
+    pulsedAt: performance.now(),
+  });
+}
+
+function handleShatter(message) {
+  const game = state.game;
+  if (!game || !state.mapView) return;
+  state.pendingMoves = [];
+  resetCharge();
+  const fills = {};
+  for (const item of message.cleared) {
+    const shade = shadesForTeam(message.teamId, game.colorCount)[item.shade];
+    fills[item.territoryId] = shade?.fill || '#cccccc';
+  }
+  playCrack();
+  state.mapView.playShatter({
+    cleared: message.cleared,
+    trappedId: message.trappedId,
+    fills,
+  });
+  const teamName = TEAM_FAMILIES[message.teamId]?.name || 'A team';
+  state.notice = `${teamName} trapped a tile! All ${teamName} tiles cracked.`;
+  const notice = document.querySelector('.notice');
+  if (notice) notice.textContent = state.notice;
 }
 
 function tryColor(territoryId) {
@@ -291,18 +364,36 @@ function tryColor(territoryId) {
   if (!game || game.over) return;
   const teamId = game.you?.teamId ?? 0;
   const shade = state.shade;
-  if (
-    !canPlace({
-      territoryId,
-      teamId,
-      shade,
-      owners: game.owners,
-      neighbors: game.map.neighbors,
-      colorCount: game.colorCount,
-    })
-  ) {
+  const claimed = Boolean(game.owners[territoryId]);
+  const legal = canPlace({
+    territoryId,
+    teamId,
+    shade,
+    owners: game.owners,
+    neighbors: game.map.neighbors,
+    colorCount: game.colorCount,
+  });
+  const result = applyChargeClick(state.charge, {
+    territoryId,
+    shade,
+    now: Date.now(),
+    legal,
+    claimed,
+  });
+  if (result.status === 'rejected' || result.status === 'cancelled') {
+    playReject();
+    state.mapView?.shakeTerritory(territoryId);
+    if (result.status === 'cancelled') resetCharge();
     return;
   }
+  if (result.status === 'progress') {
+    playTick();
+    armChargeTimer();
+    showCharge();
+    return;
+  }
+  resetCharge();
+  playUnlock();
   game.owners[territoryId] = { teamId, shade };
   game.scores = scoreTerritories(game.owners, game.teamCount);
   state.pendingMoves.push({ territoryId, teamId, shade });
@@ -324,14 +415,13 @@ function renderGame() {
         <div class="scores">
           ${game.scores.map((score, id) => `<span class="score-pill" style="border-color:${TEAM_FAMILIES[id].ink}">${TEAM_FAMILIES[id].name}: ${score}</span>`).join('')}
         </div>
-        <div class="zoom-controls">
-          <button id="zoom-in">+</button>
-          <button id="zoom-out">−</button>
-          <button id="zoom-reset">Reset</button>
+        <div class="hud-controls">
+          <button id="mute">${isMuted() ? 'Unmute' : 'Mute'}</button>
         </div>
       </div>
       <div class="map-wrap">
         <canvas id="map"></canvas>
+        <div class="notice">${escapeHtml(state.notice)}</div>
       </div>
       <div class="bottombar">
         <div class="palette" id="palette">
@@ -341,7 +431,7 @@ function renderGame() {
             </button>
           `).join('')}
         </div>
-        <div class="hint">Keys 1-${game.colorCount} pick a shade. Wheel or buttons to zoom.</div>
+        <div class="hint">Keys 1-${game.colorCount} pick a shade. Click a territory to color it.</div>
         <button id="leave-game">Leave</button>
         <p class="error">${escapeHtml(state.error)}</p>
       </div>
@@ -351,9 +441,10 @@ function renderGame() {
   const canvas = document.getElementById('map');
   state.mapView = createMapView(canvas, { onPick: tryColor });
   state.mapView.setGame(game.map, game.owners, game.colorCount);
-  document.getElementById('zoom-in').onclick = () => state.mapView.zoomIn();
-  document.getElementById('zoom-out').onclick = () => state.mapView.zoomOut();
-  document.getElementById('zoom-reset').onclick = () => state.mapView.reset();
+  document.getElementById('mute').onclick = () => {
+    setMuted(!isMuted());
+    document.getElementById('mute').textContent = isMuted() ? 'Unmute' : 'Mute';
+  };
   document.getElementById('leave-game').onclick = () => send({ type: 'leave' });
   document.querySelectorAll('[data-shade]').forEach((button) => {
     button.addEventListener('pointerdown', (event) => {

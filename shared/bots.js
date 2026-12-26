@@ -1,4 +1,5 @@
 import { legalShades } from './rules.js';
+import { moveWouldTrap } from './trap.js';
 import { pick } from './rng.js';
 
 export const BOT_DELAYS = {
@@ -14,16 +15,18 @@ export function botDelayMs(difficulty, rng) {
 }
 
 export function pickBotMove({ owners, neighbors, teamId, colorCount, rng }) {
-  const options = [];
+  const safe = [];
+  const risky = [];
   for (let territoryId = 0; territoryId < owners.length; territoryId++) {
     if (owners[territoryId]) continue;
     const shades = legalShades({ territoryId, teamId, owners, neighbors, colorCount });
-    if (shades.length) options.push({ territoryId, shades });
+    for (const shade of shades) {
+      const move = { territoryId, shade };
+      if (moveWouldTrap({ owners, neighbors, teamId, colorCount, territoryId, shade })) risky.push(move);
+      else safe.push(move);
+    }
   }
+  const options = safe.length ? safe : risky;
   if (!options.length) return null;
-  const choice = pick(rng, options);
-  return {
-    territoryId: choice.territoryId,
-    shade: pick(rng, choice.shades),
-  };
+  return pick(rng, options);
 }

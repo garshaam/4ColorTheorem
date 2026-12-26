@@ -33,8 +33,9 @@ npm test
 - Create room or Join room for multiplayer.
 - In the lobby: pick a name and team, choose 4-Color or 5-Color, choose Random or Real World, add Slow / Medium / Fast bots.
 - Up to 8 teams, up to 10 players per team.
-- Click an empty territory to color it with the selected shade. Keys `1`-`4` or `1`-`5` change shade.
-- Drag to pan, wheel or buttons to zoom.
+- Click an empty territory to color it with the selected shade. Shade N needs N clicks within about 2 seconds. Keys `1`-`4` or `1`-`5` change shade.
+- If a team leaves an empty tile with no legal shade left, every tile of that team cracks off.
+- The map stays fitted to the window.
 - The team with the most territories wins when the map is full, or when nobody has a legal move left.
 
 ## Deerdash

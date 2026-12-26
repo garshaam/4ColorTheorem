@@ -12,6 +12,13 @@ export function createMapView(canvas, { onPick }) {
     offsetX: 0,
     offsetY: 0,
     hoverId: -1,
+    charge: null,
+    shakeId: -1,
+    shakeUntil: 0,
+    shatter: null,
+    trappedId: -1,
+    trappedUntil: 0,
+    pendingOwners: null,
   };
 
   function resize() {
@@ -27,7 +34,7 @@ export function createMapView(canvas, { onPick }) {
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     cacheCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    rebuildCache();
+    fit();
   }
 
   function fit() {
@@ -96,20 +103,154 @@ export function createMapView(canvas, { onPick }) {
 
   function blit() {
     const dpr = window.devicePixelRatio || 1;
+    const now = performance.now();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(cache, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.save();
+    if (state.shakeId >= 0 && now < state.shakeUntil) {
+      const wobble = Math.sin(now / 18) * 3;
+      ctx.translate(wobble, Math.cos(now / 16) * 2);
+    }
+    ctx.translate(state.offsetX, state.offsetY);
+    ctx.scale(state.scale, state.scale);
     if (state.hoverId >= 0 && state.map) {
       const territory = state.map.territories[state.hoverId];
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.save();
-      ctx.translate(state.offsetX, state.offsetY);
-      ctx.scale(state.scale, state.scale);
       trace(ctx, territory);
       ctx.strokeStyle = 'rgba(43,33,24,0.55)';
       ctx.lineWidth = 1.4 / state.scale;
       ctx.stroke();
+    }
+    if (state.trappedId >= 0 && now < state.trappedUntil && state.map) {
+      const territory = state.map.territories[state.trappedId];
+      trace(ctx, territory);
+      ctx.strokeStyle = '#8b1e1e';
+      ctx.lineWidth = 3.2 / state.scale;
+      ctx.stroke();
+    }
+    if (state.shatter && state.map) drawShatter(now);
+    if (state.charge && state.map) drawCharge(now);
+    ctx.restore();
+    if (needsAnimation(now)) requestAnimationFrame(blit);
+  }
+
+  function needsAnimation(now) {
+    return Boolean(
+      state.charge ||
+      state.shatter ||
+      (state.shakeId >= 0 && now < state.shakeUntil) ||
+      (state.trappedId >= 0 && now < state.trappedUntil),
+    );
+  }
+
+  function drawCharge(now) {
+    const charge = state.charge;
+    const territory = state.map.territories[charge.territoryId];
+    if (!territory) return;
+    const radius = Math.max(16, 22 / Math.sqrt(state.scale));
+    const pulse = 1 + Math.max(0, 1 - (now - charge.pulsedAt) / 160) * 0.22;
+    ctx.save();
+    ctx.translate(territory.centroid.x, territory.centroid.y);
+    ctx.scale(pulse, pulse);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,248,232,0.88)';
+    ctx.fill();
+    ctx.strokeStyle = '#2b2118';
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    const gap = 0.22;
+    const sweep = (Math.PI * 2) / charge.needed;
+    for (let i = 0; i < charge.needed; i++) {
+      const start = -Math.PI / 2 + i * sweep + gap / 2;
+      const end = start + sweep - gap;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius, start, end);
+      ctx.strokeStyle = i < charge.clicks ? charge.color : 'rgba(43,33,24,0.4)';
+      ctx.lineWidth = i < charge.clicks ? 5.4 : 2.8;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawShatter(now) {
+    const shatter = state.shatter;
+    const t = Math.min(1, (now - shatter.startedAt) / 720);
+    const fade = 1 - t;
+    for (const item of shatter.cleared) {
+      const territory = state.map.territories[item.territoryId];
+      if (!territory) continue;
+      ctx.save();
+      const jitter = (1 - t) * Math.sin(now / 20 + item.territoryId) * 2.4;
+      ctx.translate(jitter, -jitter * 0.6);
+      trace(ctx, territory);
+      ctx.globalAlpha = fade;
+      ctx.fillStyle = item.fill;
+      ctx.fill();
+      ctx.globalAlpha = 0.15 + (1 - fade) * 0.85;
+      ctx.fillStyle = '#f7edd4';
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      drawCracks(territory, t);
       ctx.restore();
     }
+    if (t >= 1) {
+      state.shatter = null;
+      if (state.pendingOwners) {
+        const owners = state.pendingOwners;
+        state.pendingOwners = null;
+        applyOwners(owners);
+      }
+    }
+  }
+
+  function drawCracks(territory, t) {
+    ctx.save();
+    trace(ctx, territory);
+    ctx.clip();
+    ctx.strokeStyle = '#1b140e';
+    ctx.lineWidth = 1.6 / Math.sqrt(state.scale);
+    ctx.lineJoin = 'round';
+    const reach = 8 + t * 22;
+    for (let i = 0; i < 5; i++) {
+      const angle = (i / 5) * Math.PI * 2 + territory.id * 0.3;
+      ctx.beginPath();
+      ctx.moveTo(territory.centroid.x, territory.centroid.y);
+      let x = territory.centroid.x;
+      let y = territory.centroid.y;
+      for (let step = 1; step <= 4; step++) {
+        const jag = ((step * 17 + i * 9 + territory.id) % 7) - 3;
+        x += Math.cos(angle) * (reach / 4) + jag * 0.4;
+        y += Math.sin(angle) * (reach / 4) - jag * 0.3;
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function applyOwners(owners) {
+    const previous = state.owners;
+    state.owners = owners.map((owner) => (owner ? { ...owner } : null));
+    if (!previous.length) {
+      rebuildCache();
+      return;
+    }
+    let changed = 0;
+    let lastChanged = -1;
+    for (let i = 0; i < state.owners.length; i++) {
+      const before = previous[i];
+      const after = state.owners[i];
+      const same = (!before && !after) || (before && after && before.teamId === after.teamId && before.shade === after.shade);
+      if (!same) {
+        changed += 1;
+        lastChanged = i;
+      }
+    }
+    if (changed === 0) blit();
+    else if (changed === 1) paintTerritory(lastChanged);
+    else rebuildCache();
   }
 
   function fillTerritory(target, territory, owner) {
@@ -196,17 +337,6 @@ export function createMapView(canvas, { onPick }) {
     target.restore();
   }
 
-  function zoomAt(clientX, clientY, factor) {
-    const rect = canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    const world = screenToWorld(x, y);
-    state.scale = Math.min(8, Math.max(0.25, state.scale * factor));
-    state.offsetX = x - world.x * state.scale;
-    state.offsetY = y - world.y * state.scale;
-    rebuildCache();
-  }
-
   function pickAt(clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
     const world = screenToWorld(clientX - rect.left, clientY - rect.top);
@@ -216,8 +346,11 @@ export function createMapView(canvas, { onPick }) {
 
   canvas.addEventListener('wheel', (event) => {
     event.preventDefault();
-    zoomAt(event.clientX, event.clientY, event.deltaY < 0 ? 1.12 : 0.89);
   }, { passive: false });
+
+  canvas.addEventListener('gesturestart', (event) => {
+    event.preventDefault();
+  });
 
   canvas.addEventListener('pointerdown', (event) => {
     if (event.button !== 0) return;
@@ -235,7 +368,6 @@ export function createMapView(canvas, { onPick }) {
 
   window.addEventListener('resize', () => {
     resize();
-    fit();
   });
 
   return {
@@ -256,40 +388,45 @@ export function createMapView(canvas, { onPick }) {
       this.setOwners(owners);
     },
     setOwners(owners) {
-      const previous = state.owners;
-      state.owners = owners.map((owner) => (owner ? { ...owner } : null));
-      if (!previous.length) {
-        rebuildCache();
+      if (state.shatter) {
+        state.pendingOwners = owners;
         return;
       }
-      let changed = 0;
-      let lastChanged = -1;
-      for (let i = 0; i < state.owners.length; i++) {
-        const before = previous[i];
-        const after = state.owners[i];
-        const same = (!before && !after) || (before && after && before.teamId === after.teamId && before.shade === after.shade);
-        if (!same) {
-          changed += 1;
-          lastChanged = i;
-        }
-      }
-      if (changed === 0) {
-        blit();
-        return;
-      }
-      if (changed === 1) paintTerritory(lastChanged);
-      else rebuildCache();
+      applyOwners(owners);
     },
-    zoomIn() {
-      const rect = canvas.getBoundingClientRect();
-      zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 1.18);
+    setCharge(charge) {
+      state.charge = charge;
+      blit();
     },
-    zoomOut() {
-      const rect = canvas.getBoundingClientRect();
-      zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 0.84);
+    shakeTerritory(territoryId) {
+      state.shakeId = territoryId;
+      state.shakeUntil = performance.now() + 280;
+      blit();
     },
-    reset: fit,
+    playShatter({ cleared, trappedId, fills }) {
+      state.charge = null;
+      state.shatter = {
+        startedAt: performance.now(),
+        cleared: cleared.map((item) => ({
+          territoryId: item.territoryId,
+          fill: fills[item.territoryId] || '#cccccc',
+        })),
+      };
+      state.trappedId = trappedId;
+      state.trappedUntil = performance.now() + 1600;
+      blit();
+    },
     resize,
+    screenPoint(territoryId) {
+      if (!state.map) return null;
+      const territory = state.map.territories[territoryId];
+      if (!territory) return null;
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: rect.left + state.offsetX + territory.centroid.x * state.scale,
+        y: rect.top + state.offsetY + territory.centroid.y * state.scale,
+      };
+    },
   };
 }
 

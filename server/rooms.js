@@ -9,6 +9,7 @@ import {
   teamHasRoom,
 } from '../shared/rules.js';
 import { botDelayMs, pickBotMove } from '../shared/bots.js';
+import { applyTrapReset } from '../shared/trap.js';
 import { mulberry32 } from '../shared/rng.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -80,6 +81,12 @@ export function createRoomHub() {
     }
   }
 
+  function broadcast(room, payload) {
+    for (const player of room.players) {
+      if (player.socket) send(player.socket, payload);
+    }
+  }
+
   function teamSize(room, teamId) {
     return room.players.filter((player) => player.teamId === teamId).length;
   }
@@ -123,6 +130,20 @@ export function createRoomHub() {
       return { error: 'That color cannot go there.' };
     }
     room.owners[territoryId] = { teamId: player.teamId, shade };
+    const shatter = applyTrapReset({
+      owners: room.owners,
+      neighbors: room.map.neighbors,
+      teamId: player.teamId,
+      colorCount: room.colorCount,
+    });
+    if (shatter) {
+      broadcast(room, {
+        type: 'team_shatter',
+        teamId: shatter.teamId,
+        trappedId: shatter.trappedId,
+        cleared: shatter.cleared,
+      });
+    }
     finishIfNeeded(room);
     broadcastGame(room);
     return { ok: true };
