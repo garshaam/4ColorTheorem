@@ -60,6 +60,10 @@ function connect() {
       handleShatter(message);
       return;
     }
+    if (message.type === 'tile_crack') {
+      handleCrack(message);
+      return;
+    }
     if (message.type === 'game') {
       const first = !state.game;
       state.confirmedGame = cloneGame(message);
@@ -143,29 +147,24 @@ function renderHome() {
   app.innerHTML = `
     <div class="page">
       <h1>4 Color Theorem</h1>
-      <p class="subtitle">Color the map. Don't match a neighbor from your own team.</p>
+      <p class="subtitle">In 1852 Francis Guthrie colored England's counties and asked why four crayons always seemed enough. The question waited.</p>
       <div class="panel">
         <div class="row">
           <label>Name <input id="name" maxlength="18" value="${escapeHtml(state.name)}" /></label>
         </div>
         <div class="row">
-          <button class="primary" id="play-bots">Play vs Bots</button>
-          <button id="create">Create room</button>
+          <button class="primary" id="create">Create room</button>
         </div>
         <div class="row">
           <label>Room code <input id="code" maxlength="5" /></label>
           <button id="join">Join room</button>
         </div>
         <p class="error">${escapeHtml(state.error)}</p>
-        <p class="hint">Each team has its own crayons. Shade N needs N clicks. If you trap a tile, your team cracks.</p>
+        <p class="hint">Kempe's 1879 proof lasted eleven years, until Heawood found the hole and kept five colors as a consolation prize. Appel and Haken finished the job in 1976 with a computer, which annoyed anyone who wanted a proof they could read on a train. Martin Gardner later printed a map that needed five colors. It was April 1.</p>
       </div>
     </div>
   `;
   bindName();
-  document.getElementById('play-bots').onclick = () => {
-    saveName();
-    send({ type: 'playBots', name: state.name, colorCount: 4, mapType: 'random' });
-  };
   document.getElementById('create').onclick = () => {
     saveName();
     send({ type: 'create', name: state.name, teamCount: 4, colorCount: 4, mapType: 'random' });
@@ -182,7 +181,7 @@ function renderLobby() {
   app.innerHTML = `
     <div class="page">
       <h1>Lobby ${escapeHtml(lobby.roomCode)}</h1>
-      <p class="subtitle">Share the room code. Click a team to join it, then start.</p>
+      <p class="subtitle">Share the room code. Click a team to join it, then start. ${lobby.colorCount === 5 ? "Five colors is Heawood's backup plan, now a game mode." : 'Four is the theorem. Five is just showing off.'}</p>
       <div class="panel">
         <div class="row">
           <label>Name <input id="name" maxlength="18" value="${escapeHtml(state.name)}" /></label>
@@ -250,13 +249,19 @@ function teamCard(lobby, teamId) {
   const family = TEAM_FAMILIES[teamId];
   const members = lobby.players.filter((player) => player.teamId === teamId);
   const mine = lobby.you.teamId === teamId;
+  const swatches = shadesForTeam(teamId, lobby.colorCount);
+  const tint = swatches[0].fill;
+  const strong = swatches[1].fill;
   return `
-    <div class="team-card ${mine ? 'mine' : ''}" data-pick-team="${teamId}" style="border-color:${family.ink}">
-      <h3>${family.name}${mine ? ' · you' : ''}</h3>
+    <div class="team-card ${mine ? 'mine' : ''}" data-pick-team="${teamId}" style="border-color:${family.ink}; background:${mine ? strong : tint}">
+      <div class="team-card-head">
+        <h3>${family.name}${mine ? ' · you' : ''}</h3>
+        <div class="team-swatches">${swatches.map((shade) => `<span style="background:${shade.fill}"></span>`).join('')}</div>
+      </div>
       <div class="team-members">
         ${members.map((player) => `
           <div class="player-line">
-            <span>${escapeHtml(player.name)}${player.host ? ' (host)' : ''}</span>
+            <span>${escapeHtml(player.name)}${player.host ? ' (host)' : ''}${player.bot ? ` · ${player.difficulty}` : ''}</span>
             ${lobby.you.host && player.bot ? `<button class="remove-bot" data-remove-bot="${player.id}" title="Remove bot">×</button>` : ''}
           </div>
         `).join('') || '<div class="player-line"><span>Empty</span></div>'}
@@ -337,6 +342,28 @@ function showCharge() {
   });
 }
 
+function handleCrack(message) {
+  const game = state.game;
+  if (!game || !state.mapView) return;
+  state.pendingMoves = [];
+  resetCharge();
+  const shade = shadesForTeam(message.teamId, game.colorCount)[message.shade];
+  const fills = { [message.territoryId]: shade?.fill || '#cccccc' };
+  for (const item of message.cleared) {
+    const itemShade = shadesForTeam(item.teamId, game.colorCount)[item.shade];
+    fills[item.territoryId] = itemShade?.fill || '#cccccc';
+  }
+  playCrack();
+  state.mapView.playShatter({
+    cleared: [{ territoryId: message.territoryId, shade: message.shade }, ...message.cleared],
+    trappedId: message.territoryId,
+    fills,
+  });
+  state.notice = 'Same shade cracked both tiles.';
+  const notice = document.querySelector('.notice');
+  if (notice) notice.textContent = state.notice;
+}
+
 function handleShatter(message) {
   const game = state.game;
   if (!game || !state.mapView) return;
@@ -373,6 +400,17 @@ function tryColor(territoryId) {
     neighbors: game.map.neighbors,
     colorCount: game.colorCount,
   });
+  if (!claimed && !legal) {
+    const conflicts = (game.map.neighbors[territoryId] || []).filter((neighborId) => {
+      const owner = game.owners[neighborId];
+      return owner && owner.teamId === teamId && owner.shade === shade;
+    });
+    if (conflicts.length) {
+      resetCharge();
+      send({ type: 'color', territoryId, shade });
+      return;
+    }
+  }
   const result = applyChargeClick(state.charge, {
     territoryId,
     shade,
@@ -463,11 +501,21 @@ function renderGame() {
 function resultsHtml(game) {
   const names = game.winners.map((id) => TEAM_FAMILIES[id].name).join(' and ');
   const title = game.winners.length > 1 ? `Tie: ${names}` : `${names} wins`;
+  const winner = TEAM_FAMILIES[game.winners[0]] || TEAM_FAMILIES[0];
+  const banner = shadesForTeam(game.winners[0] ?? 0, game.colorCount)[1].fill;
+  const tie = game.winners.length > 1;
+  const quip = tie
+    ? 'A tie. Guthrie would have asked for another county.'
+    : 'Four colors, one winner, and nobody had to check a computer printout.';
   return `
     <div class="overlay">
-      <div class="panel">
-        <h2>${title}</h2>
-        <p>${game.scores.map((score, id) => `${TEAM_FAMILIES[id].name}: ${score}`).join(' · ')}</p>
+      <div class="panel result-card" style="border-color:${winner.ink}; background:${tie ? '#fff8e8' : banner}">
+        <div class="result-banner" style="background:${winner.ink}; color:#fff8e8">${title}</div>
+        <h2 style="color:${winner.ink}">${title}</h2>
+        <div class="result-scores">
+          ${game.scores.map((score, id) => `<span class="score-pill" style="border-color:${TEAM_FAMILIES[id].ink}; background:${shadesForTeam(id, game.colorCount)[0].fill}">${TEAM_FAMILIES[id].name}: ${score}</span>`).join('')}
+        </div>
+        <p class="hint">${quip}</p>
         <div class="row">
           <button class="primary" id="play-again">Play Again</button>
           <button id="back-lobby">Back to Lobby</button>

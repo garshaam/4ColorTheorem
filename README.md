@@ -29,12 +29,12 @@ npm test
 
 ## How to play
 
-- Play vs Bots starts a solo match right away.
-- Create room or Join room for multiplayer.
+- Create room or Join room. Add bots in the lobby if you want them.
 - In the lobby: pick a name and team, choose 4-Color or 5-Color, choose Random or Real World, add Slow / Medium / Fast bots.
 - Up to 8 teams, up to 10 players per team.
 - Click an empty territory to color it with the selected shade. Shade N needs N clicks within about 2 seconds. Keys `1`-`4` or `1`-`5` change shade.
 - If a team leaves an empty tile with no legal shade left, every tile of that team cracks off.
+- Clicking an empty tile with the same shade as a neighboring tile of your own team cracks both tiles and clears the neighbor.
 - The map stays fitted to the window.
 - The team with the most territories wins when the map is full, or when nobody has a legal move left.
 

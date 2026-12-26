@@ -102,6 +102,68 @@ describe('websocket multiplayer flow', () => {
     assert.equal(joined.roomCode, created.roomCode);
   });
 
+  it('names bots Bot 1, Bot 2 without difficulty words', async () => {
+    const host = new WebSocket(url);
+    await once(host, 'open');
+    host.send(JSON.stringify({ type: 'create', name: 'Ada', teamCount: 2, colorCount: 4, mapType: 'random' }));
+    const created = await waitFor(host, (message) => message.type === 'lobby');
+    host.send(JSON.stringify({ type: 'addBot', teamId: 1, difficulty: 'slow' }));
+    const one = await waitFor(host, (message) => message.type === 'lobby' && message.players.some((player) => player.bot));
+    host.send(JSON.stringify({ type: 'addBot', teamId: 1, difficulty: 'fast' }));
+    const two = await waitFor(host, (message) => message.type === 'lobby' && message.players.filter((player) => player.bot).length === 2);
+    const names = two.players.filter((player) => player.bot).map((player) => player.name);
+    assert.deepEqual(names, ['Bot 1', 'Bot 2']);
+    assert.equal(names.some((name) => /slow|medium|fast/i.test(name)), false);
+    assert.equal(one.players.find((player) => player.bot).name, 'Bot 1');
+    host.close();
+    assert.equal(created.you.host, true);
+  });
+
+  it('cracks and resets a same-shade neighbor while enemy neighbors stay legal', async () => {
+    const host = new WebSocket(url);
+    await once(host, 'open');
+    host.send(JSON.stringify({ type: 'create', name: 'Ada', teamCount: 2, colorCount: 4, mapType: 'random' }));
+    const created = await waitFor(host, (message) => message.type === 'lobby');
+    const guest = new WebSocket(url);
+    await once(guest, 'open');
+    guest.send(JSON.stringify({ type: 'join', name: 'Bea', roomCode: created.roomCode }));
+    await waitFor(guest, (message) => message.type === 'lobby');
+    guest.send(JSON.stringify({ type: 'pickTeam', teamId: 1 }));
+    await waitFor(guest, (message) => message.type === 'lobby' && message.you.teamId === 1);
+    host.send(JSON.stringify({ type: 'start' }));
+    const started = await waitFor(host, (message) => message.type === 'game');
+    await waitFor(guest, (message) => message.type === 'game');
+
+    const first = 0;
+    const neighbor = started.map.neighbors[first][0];
+    const colored = waitFor(host, (message) => message.type === 'game' && message.owners[first]);
+    host.send(JSON.stringify({ type: 'color', territoryId: first, shade: 0 }));
+    await colored;
+
+    const crackWait = waitFor(host, (message) => message.type === 'tile_crack');
+    const afterWait = waitFor(host, (message) => message.type === 'game' && message.owners[first] == null);
+    host.send(JSON.stringify({ type: 'color', territoryId: neighbor, shade: 0 }));
+    const cracked = await crackWait;
+    const afterCrack = await afterWait;
+    assert.equal(cracked.territoryId, neighbor);
+    assert.equal(cracked.cleared.some((item) => item.territoryId === first), true);
+    assert.equal(afterCrack.owners[neighbor], null);
+    assert.equal(afterCrack.scores[0], 0);
+
+    const enemyWait = waitFor(guest, (message) => message.type === 'game' && message.owners[first]?.teamId === 1);
+    guest.send(JSON.stringify({ type: 'color', territoryId: first, shade: 0 }));
+    const enemy = await enemyWait;
+    const legalWait = waitFor(host, (message) => message.type === 'game' && message.owners[neighbor]?.teamId === 0);
+    host.send(JSON.stringify({ type: 'color', territoryId: neighbor, shade: 0 }));
+    const legal = await legalWait;
+    assert.equal(enemy.owners[first].shade, 0);
+    assert.equal(legal.owners[first].teamId, 1);
+    assert.equal(legal.owners[neighbor].shade, 0);
+
+    host.close();
+    guest.close();
+  });
+
   it('rejects a ninth team and an eleventh player on one team', async () => {
     const host = new WebSocket(url);
     await once(host, 'open');

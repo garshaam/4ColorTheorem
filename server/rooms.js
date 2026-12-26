@@ -10,6 +10,7 @@ import {
 } from '../shared/rules.js';
 import { botDelayMs, pickBotMove } from '../shared/bots.js';
 import { applyTrapReset } from '../shared/trap.js';
+import { crackSameShadeNeighbors, sameShadeConflicts } from '../shared/crack.js';
 import { mulberry32 } from '../shared/rng.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -127,7 +128,31 @@ export function createRoomHub() {
         colorCount: room.colorCount,
       })
     ) {
-      return { error: 'That color cannot go there.' };
+      const conflicts = sameShadeConflicts({
+        territoryId,
+        teamId: player.teamId,
+        shade,
+        owners: room.owners,
+        neighbors: room.map.neighbors,
+      });
+      if (!conflicts.length) return { error: 'That color cannot go there.' };
+      const crack = crackSameShadeNeighbors({
+        owners: room.owners,
+        territoryId,
+        teamId: player.teamId,
+        shade,
+        neighbors: room.map.neighbors,
+      });
+      broadcast(room, {
+        type: 'tile_crack',
+        teamId: crack.teamId,
+        shade: crack.shade,
+        territoryId: crack.territoryId,
+        cleared: crack.cleared,
+      });
+      finishIfNeeded(room);
+      broadcastGame(room);
+      return { ok: true, cracked: true };
     }
     room.owners[territoryId] = { teamId: player.teamId, shade };
     const shatter = applyTrapReset({
@@ -216,10 +241,10 @@ export function createRoomHub() {
       return;
     }
     const type = message?.type;
-    if (type === 'create' || type === 'playBots') {
+    if (type === 'create') {
       leave(socket);
       const name = cleanName(message.name);
-      const teamCount = type === 'playBots' ? 4 : clampTeamCount(message.teamCount ?? 4);
+      const teamCount = clampTeamCount(message.teamCount ?? 4);
       const colorCount = message.colorCount === 5 ? 5 : 4;
       const mapType = message.mapType === 'world' ? 'world' : 'random';
       const room = {
@@ -247,22 +272,7 @@ export function createRoomHub() {
       room.players.push(player);
       rooms.set(room.code, room);
       sockets.set(socket, { roomCode: room.code, playerId: player.id });
-      if (type === 'playBots') {
-        for (let teamId = 1; teamId < 4; teamId++) {
-          room.players.push({
-            id: makeId(),
-            name: `Bot ${teamId + 1}`,
-            teamId,
-            host: false,
-            bot: true,
-            difficulty: 'medium',
-            socket: null,
-          });
-        }
-        startRoom(room);
-      } else {
-        send(socket, lobbyState(room, player));
-      }
+      send(socket, lobbyState(room, player));
       return;
     }
 
@@ -346,9 +356,10 @@ export function createRoomHub() {
         send(socket, { type: 'error', error: 'That team is full.' });
         return;
       }
+      const botNumber = room.players.filter((member) => member.bot).length + 1;
       room.players.push({
         id: makeId(),
-        name: `${difficulty[0].toUpperCase()}${difficulty.slice(1)} bot`,
+        name: `Bot ${botNumber}`,
         teamId,
         host: false,
         bot: true,
